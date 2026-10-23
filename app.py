@@ -44,30 +44,28 @@ NOT_FOUND_HTML = """
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 
-
 @app.errorhandler(404)
 def not_found(e):
     if request.accept_mimetypes.best == "text/html":
         return render_template_string(NOT_FOUND_HTML, site_url=SITE_URL), 404
     return jsonify({"error": "not found"}), 404
 
+ALLOWED_ORIGINS = {
+    "http://localhost:63342",   
+    "https://cobotl.github.io", 
+}
 
 @app.after_request
 def add_cors_headers(response):
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    origin = request.headers.get("Origin")
+    if origin in ALLOWED_ORIGINS:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     return response
-
-
-@app.route("/api/<path:path>", methods=["OPTIONS"])
-def cors_preflight(path):
-    return "", 204
-
 
 def allowed_file(filename, allowed_ext):
     return "." in filename and filename.rsplit(".", 1)[1].lower() in allowed_ext
-
 
 def require_auth(f):
     @wraps(f)
@@ -78,15 +76,41 @@ def require_auth(f):
         token = auth_header.split(" ", 1)[1].strip()
         conn = get_db()
         row = conn.execute(
-            "SELECT sessions.user_id, users.username FROM sessions "
+            "SELECT sessions.user_id, users.username, users.banned FROM sessions "
             "JOIN users ON users.id = sessions.user_id WHERE token = ?",
             (token,),
         ).fetchone()
         conn.close()
         if row is None:
             return jsonify({"error": "invalid or expired token"}), 401
+        if row["banned"]:
+            return jsonify({"error": "this account has been banned"}), 403
         request.user_id = row["user_id"]
         request.username = row["username"]
+        return f(*args, **kwargs)
+    return wrapper
+
+def require_admin(f):
+    @wraps(f)
+    @require_auth
+    def wrapper(*args, **kwargs):
+        conn = get_db()
+        row = conn.execute(
+            "SELECT is_admin FROM users WHERE id = ?", (request.user_id,)
+        ).fetchone()
+        conn.close()
+        if row is None or not row["is_admin"]:
+            return jsonify({"error": "admins only"}), 403
+        return f(*args, **kwargs)
+    return wrapper
+
+def require_cobolt(f):
+    """Only the Cobolt account (the founder) may grant or revoke admin."""
+    @wraps(f)
+    @require_auth
+    def wrapper(*args, **kwargs):
+        if request.username != "Cobolt":
+            return jsonify({"error": "only Cobolt can do this"}), 403
         return f(*args, **kwargs)
     return wrapper
 
@@ -122,12 +146,14 @@ def login():
     password = data.get("password") or ""
     conn = get_db()
     user = conn.execute(
-        "SELECT id, password_hash FROM users WHERE username = ?", (username,)
+        "SELECT id, password_hash, banned FROM users WHERE username = ?", (username,)
     ).fetchone()
     if user is None or not check_password_hash(user["password_hash"], password):
         conn.close()
         return jsonify({"error": "invalid username or password"}), 401
-
+    if user["banned"]:
+        conn.close()
+        return jsonify({"error": "this account has been banned"}), 403
     token = secrets.token_hex(32)
     conn.execute(
         "INSERT INTO sessions (token, user_id) VALUES (?, ?)",
@@ -147,7 +173,6 @@ def logout():
     conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
     conn.commit()
     conn.close()
-
     return jsonify({"message": "logged out"}), 200
 
 @app.route("/api/posts", methods=["GET"])
@@ -159,7 +184,6 @@ def list_posts():
         "ORDER BY posts.created_at DESC"
     ).fetchall()
     conn.close()
-
     return jsonify([dict(r) for r in rows]), 200
 
 @app.route("/api/posts", methods=["POST"])
@@ -178,7 +202,6 @@ def create_post():
     conn.commit()
     post_id = cur.lastrowid
     conn.close()
-
     return jsonify({"id": post_id, "message": "post created"}), 201
 
 @app.route("/api/games", methods=["GET"])
@@ -206,8 +229,10 @@ def upload_game():
     game_file = request.files["game_file"]
     if game_file.filename == "" or not allowed_file(game_file.filename, ALLOWED_GAME_EXT):
         return jsonify({"error": "invalid or missing game file (allowed: zip, tar, gz, 7z)"}), 400
+
     game_filename = secrets.token_hex(8) + "_" + secure_filename(game_file.filename)
     game_file.save(os.path.join(GAMES_DIR, game_filename))
+
     image_filename = None
     if "image_file" in request.files:
         image_file = request.files["image_file"]
@@ -216,6 +241,7 @@ def upload_game():
                 return jsonify({"error": "invalid image file type"}), 400
             image_filename = secrets.token_hex(8) + "_" + secure_filename(image_file.filename)
             image_file.save(os.path.join(IMAGES_DIR, image_filename))
+
     conn = get_db()
     cur = conn.execute(
         "INSERT INTO games (user_id, title, description, filename, image_filename) "
@@ -236,15 +262,95 @@ def download_game(game_id):
     if game is None:
         abort(404)
     return send_from_directory(GAMES_DIR, game["filename"], as_attachment=True)
+
 @app.route("/api/images/<path:filename>", methods=["GET"])
 def get_image(filename):
     return send_from_directory(IMAGES_DIR, filename)
+
+@app.route("/api/admin/users", methods=["GET"])
+@require_admin
+def list_users():
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT id, username, is_admin, banned, created_at FROM users ORDER BY id"
+    ).fetchall()
+    conn.close()
+    return jsonify([dict(r) for r in rows]), 200
+
+
+@app.route("/api/admin/users/<int:user_id>/grant", methods=["POST"])
+@require_cobolt
+def grant_admin(user_id):
+    conn = get_db()
+    user = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    if user is None:
+        conn.close()
+        return jsonify({"error": "user not found"}), 404
+    conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({"message": f"{user['username']} is now an admin"}), 200
+
+
+@app.route("/api/admin/users/<int:user_id>/revoke", methods=["POST"])
+@require_cobolt
+def revoke_admin(user_id):
+    conn = get_db()
+    user = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    if user is None:
+        conn.close()
+        return jsonify({"error": "user not found"}), 404
+    if user["username"] == "Cobolt":
+        conn.close()
+        return jsonify({"error": "Cobolt's admin status cannot be revoked"}), 400
+    conn.execute("UPDATE users SET is_admin = 0 WHERE id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({"message": f"{user['username']}'s admin access has been revoked"}), 200
+
+
+@app.route("/api/admin/users/<int:user_id>/ban", methods=["POST"])
+@require_admin
+def ban_user(user_id):
+    conn = get_db()
+    user = conn.execute(
+        "SELECT username, is_admin FROM users WHERE id = ?", (user_id,)
+    ).fetchone()
+    if user is None:
+        conn.close()
+        return jsonify({"error": "user not found"}), 404
+    if user["is_admin"] and request.username != "Cobolt":
+        conn.close()
+        return jsonify({"error": "only Cobolt can ban an admin"}), 403
+    if user["username"] == "Cobolt":
+        conn.close()
+        return jsonify({"error": "Cobolt cannot be banned"}), 400
+    conn.execute("UPDATE users SET banned = 1 WHERE id = ?", (user_id,))
+    conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({"message": f"{user['username']} has been banned"}), 200
+
+@app.route("/api/admin/users/<int:user_id>/unban", methods=["POST"])
+@require_admin
+def unban_user(user_id):
+    conn = get_db()
+    user = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    if user is None:
+        conn.close()
+        return jsonify({"error": "user not found"}), 404
+    conn.execute("UPDATE users SET banned = 0 WHERE id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+    return jsonify({"message": f"{user['username']} has been unbanned"}), 200
+
 @app.route("/api/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok"}), 200
 
+init_db()
+os.makedirs(GAMES_DIR, exist_ok=True)
+os.makedirs(IMAGES_DIR, exist_ok=True)
+
 if __name__ == "__main__":
-    init_db()
-    os.makedirs(GAMES_DIR, exist_ok=True)
-    os.makedirs(IMAGES_DIR, exist_ok=True)
     app.run(host="0.0.0.0", port=5000, debug=True)
