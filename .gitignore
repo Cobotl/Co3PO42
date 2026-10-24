@@ -1,0 +1,5 @@
+venv/
+cobolt.db
+uploads/
+__pycache__/
+*.bak
